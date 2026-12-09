@@ -64,13 +64,20 @@ export function startGame(canvas: HTMLCanvasElement, hooks: Hooks, startFabric: 
   const debug = q.get('debug') ?? ''
   const qf = q.get('fabric') as FabricId | null
   let fabric: FabricId = qf && FABRICS.includes(qf) ? qf : startFabric
-  const gl = canvas.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: !!shot, premultipliedAlpha: false })
+  // no GPU (a software rasteriser draws on the main thread): 1 px per css px and no MSAA. ?lite=1 / ?lite=0 force it
+  const lite = q.has('lite') ? q.get('lite') !== '0' : !shot && softGL()
+  const gl = canvas.getContext('webgl', { antialias: !lite, alpha: false, preserveDrawingBuffer: !!shot, premultipliedAlpha: false })
   if (!gl) {
     hooks.onNoGL()
     return { swap: () => {}, dispose: () => {} }
   }
-  const r = new Renderer(gl, seed)
+  // live, the textures are made a few per task before the first frame (see the boot at the end)
+  const r = new Renderer(gl, seed, !shot)
   let lost = false
+  /** seconds with nothing moving; a resize, a restored context or coming back to the tab resets it */
+  let idle = 0
+  /** the next frame must be drawn even if the picture is frozen (the canvas was resized or restored) */
+  let needDraw = true
   canvas.addEventListener('webglcontextlost', (e) => {
     e.preventDefault()
     lost = true
@@ -78,6 +85,8 @@ export function startGame(canvas: HTMLCanvasElement, hooks: Hooks, startFabric: 
   canvas.addEventListener('webglcontextrestored', () => {
     r.init()
     lost = false
+    idle = 0
+    needDraw = true
   })
   if (!shot) (window.requestIdleCallback ?? setTimeout)(() => A.prepare())
 
@@ -95,7 +104,11 @@ export function startGame(canvas: HTMLCanvasElement, hooks: Hooks, startFabric: 
   let W = 0, H = 0, dpr = 1
   let scale = 0, scaleV = 0
   const resize = () => {
-    dpr = Math.min(2, window.devicePixelRatio || 1)
+    dpr = lite ? 1 : Math.min(2, window.devicePixelRatio || 1)
+    idle = 0
+    needDraw = true
+    // no GPU, the picture freezes right after the next frame: the camera takes its new framing at once
+    if (lite) scale = scaleV = 0
     W = window.innerWidth
     H = window.innerHeight
     canvas.width = Math.round(W * dpr)
@@ -774,7 +787,7 @@ export function startGame(canvas: HTMLCanvasElement, hooks: Hooks, startFabric: 
   }
 
   // ---- harness ----
-  const toy = { seed, ready: false, shot, fabric, hem: { deg: 0, rho: 0 }, psi: 0, omega: 0, simMs: 0, degrade: 0, under: -1, ctl: -1, items: 0, drawn: false }
+  const toy = { seed, ready: false, shot, fabric, hem: { deg: 0, rho: 0 }, psi: 0, omega: 0, simMs: 0, degrade: 0, under: -1, ctl: -1, items: 0, drawn: false, lite, idle: 0, tapeV: 0, frozen: false }
   ;(window as unknown as Record<string, unknown>).__toy = toy
   // the coins lying still, on screen (tests of the portal to scratch)
   if (import.meta.env.DEV) (toy as Record<string, unknown>).coins = () => items.filter((i) => i.coin && i.rest).map((i) => toScreen(i.x, i.y, i.z))
@@ -888,7 +901,18 @@ export function startGame(canvas: HTMLCanvasElement, hooks: Hooks, startFabric: 
     )
   }
 
-  let raf = 0, last = performance.now(), slow = 0, idle = 0
+  /** how far the tape measure crept over the form in the last tick (largest link move, m) */
+  const tapeLast = new Float32Array(tape)
+  let tapeMove = 1
+  /** frames in a row that came more than 100 ms apart */
+  let starved = 0
+  const tapeMoved = () => {
+    let m = 0
+    for (let i = 0; i < tape.length; i++) m = Math.max(m, Math.abs(tape[i] - tapeLast[i]))
+    tapeLast.set(tape)
+    return m
+  }
+  let raf = 0, last = performance.now(), slow = 0
   const loop = (now: number) => {
     raf = requestAnimationFrame(loop)
     if (lost || document.hidden) {
@@ -896,12 +920,30 @@ export function startGame(canvas: HTMLCanvasElement, hooks: Hooks, startFabric: 
       return
     }
     const dt = Math.min(1 / 30, (now - last) / 1000)
-    // asleep: nothing moving, render at about 20 fps
+    // asleep: nothing moving, render at about 20 fps; once the tape has settled too, the picture is still and
+    // nothing is simulated or drawn until a touch, the wheel, a key, a resize or a fabric swap moves something
     const asleep = !shot && !held && omega === 0 && swapT < 0 && sway < 0 && items.every((i) => i.rest) && Math.abs(tav) + Math.abs(tbv) < 0.01
     idle = asleep ? idle + dt : 0
-    if (idle > 1.5 && now - last < 48) return
+    toy.idle = idle
+    // with no GPU the picture freezes on the first frame asleep; a device that draws slower than 10 fps freezes
+    // after the usual 1.5 s, tape or not
+    const freeze = lite ? idle > 0 : idle > 1.5 && (starved >= 5 || idle > FREEZE_CAP || tapeMove < TAPE_STILL)
+    if (freeze && !needDraw && !wantSnap) {
+      idle = Math.min(idle, FREEZE_CAP + 1)
+      toy.frozen = true
+      last = now
+      return
+    }
+    toy.frozen = false
+    if (idle > 1.5 && !needDraw && now - last < 48) return
+    needDraw = false
+    starved = now - last > 100 ? starved + 1 : 0
     last = now
-    if (!shot) tick(dt)
+    if (!shot) {
+      tick(dt)
+      tapeMove = tapeMoved()
+      toy.tapeV = tapeMove
+    }
     r.draw(frame())
     if (wantSnap) {
       wantSnap = false
@@ -918,21 +960,71 @@ export function startGame(canvas: HTMLCanvasElement, hooks: Hooks, startFabric: 
       if (!q.has('card')) toy.ready = true
     }
   }
-  if (!shot) runFor(1, () => 0)
-  raf = requestAnimationFrame(loop)
+  let disposed = false
+  if (shot) raf = requestAnimationFrame(loop)
+  else {
+    // the boot: textures, then a second of settling, in slices of about 8 ms (a slow phone stays responsive);
+    // the canvas shows from the first frame on
+    canvas.style.visibility = 'hidden'
+    const steps = [...r.initSteps(), () => runFor(0.5, () => 0), () => runFor(0.5, () => 0)]
+    sliced(steps, () => disposed, () => {
+      canvas.style.visibility = ''
+      last = performance.now()
+      raf = requestAnimationFrame(loop)
+    })
+  }
 
   const onHide = () => {
+    if (document.visibilityState === 'visible') needDraw = true
     if (document.visibilityState === 'hidden' && runs > 0) hooks.track('session_twirl', { turns: Math.floor(totalTurns), runs, peak: Math.round(visitPeak * 10), fabrics: tried.size })
   }
   document.addEventListener('visibilitychange', onHide)
   return {
     swap,
     dispose: () => {
+      disposed = true
       cancelAnimationFrame(raf)
       window.removeEventListener('resize', resize)
       window.removeEventListener('keydown', onKey)
       document.removeEventListener('visibilitychange', onHide)
     },
+  }
+}
+
+/** asleep, the picture freezes once no tape link moves more than this in a frame (m; well under a pixel), or
+ * after FREEZE_CAP s of sleep (the tape can creep for a long while) */
+const TAPE_STILL = 5e-5
+const FREEZE_CAP = 20
+
+/** runs the steps in order, yielding to the browser whenever about 8 ms have passed, then done() */
+function sliced(steps: (() => void)[], stop: () => boolean, done: () => void) {
+  const ch = new MessageChannel()
+  let i = 0
+  const go = () => {
+    if (stop()) return
+    const end = performance.now() + 8
+    while (i < steps.length) {
+      steps[i++]()
+      if (performance.now() > end) break
+    }
+    if (i < steps.length) ch.port2.postMessage(0)
+    else done()
+  }
+  ch.port1.onmessage = go
+  go()
+}
+
+/** a software rasteriser (SwiftShader, llvmpipe, WARP): no GPU, every pixel costs main-thread time */
+function softGL(): boolean {
+  try {
+    const g = document.createElement('canvas').getContext('webgl')
+    if (!g) return false
+    const e = g.getExtension('WEBGL_debug_renderer_info')
+    const s = e ? String(g.getParameter(e.UNMASKED_RENDERER_WEBGL)) : ''
+    g.getExtension('WEBGL_lose_context')?.loseContext()
+    return /swiftshader|llvmpipe|softpipe|software|basic render/i.test(s)
+  } catch {
+    return false
   }
 }
 

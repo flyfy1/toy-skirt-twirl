@@ -150,15 +150,23 @@ export class Renderer {
   seed: number
   shadowDiv = 4
 
-  constructor(gl: GL, seed: number) {
+  /** defer: the caller runs initSteps() itself, a few per task, so a slow phone never blocks for long */
+  constructor(gl: GL, seed: number, defer = false) {
     this.gl = gl
     this.seed = seed
-    this.init()
+    if (!defer) this.init()
   }
 
   /** Programs, buffers and textures (again after a lost context). */
   init() {
+    for (const s of this.initSteps()) s()
+  }
+
+  /** init() in pieces: the programs and meshes, then one texture per piece */
+  initSteps(): (() => void)[] {
     const gl = this.gl
+    const steps: (() => void)[] = []
+    steps.push(() => {
     this.lit = program(gl, LIT_VS, LIT_FS)
     this.cloth = program(gl, CLOTH_VS, CLOTH_FS)
     this.shadow = program(gl, SHADOW_VS, SHADOW_FS)
@@ -198,25 +206,29 @@ export class Renderer {
     }
     const white = { w: 1, h: 1, data: new Uint8Array([255, 255, 255, 255]) }
     this.tex.white = texture(gl, white, false, false)
-    this.tex.floor = texture(gl, B.floorTex(this.seed), true)
-    this.tex.wall = texture(gl, B.wallTex(this.seed))
-    this.tex.table = texture(gl, B.tableTex())
-    this.tex.linen = texture(gl, B.linenTex(this.seed), true)
-    this.tex.tag = texture(gl, B.tagTex(false))
-    this.tex.tagDizzy = texture(gl, B.tagTex(true))
-    this.tex.tape = texture(gl, B.tapeTex(), true)
-    this.tex.items = texture(gl, B.itemsTex())
-    this.tex.chiffon = texture(gl, B.chiffonTex(this.seed), true)
-    this.tex.slip = texture(gl, B.slipTex(), true)
-    this.tex.denim = texture(gl, B.denimTex(this.seed), true)
-    this.tex.mamian = texture(gl, B.mamianTex(), true)
-    this.tex.tulle = texture(gl, B.tulleTex(this.seed), true)
-    this.dynVB = gl.createBuffer()!
-    this.dynIB = gl.createBuffer()!
-    this.itVB = gl.createBuffer()!
-    this.itIB = gl.createBuffer()!
-    this.sh = null
-    this.layers.clear()
+    })
+    steps.push(() => (this.tex.floor = texture(gl, B.floorTex(this.seed), true)))
+    steps.push(() => (this.tex.wall = texture(gl, B.wallTex(this.seed))))
+    steps.push(() => (this.tex.table = texture(gl, B.tableTex())))
+    steps.push(() => (this.tex.linen = texture(gl, B.linenTex(this.seed), true)))
+    steps.push(() => (this.tex.tag = texture(gl, B.tagTex(false))))
+    steps.push(() => (this.tex.tagDizzy = texture(gl, B.tagTex(true))))
+    steps.push(() => (this.tex.tape = texture(gl, B.tapeTex(), true)))
+    steps.push(() => (this.tex.items = texture(gl, B.itemsTex())))
+    steps.push(() => (this.tex.chiffon = texture(gl, B.chiffonTex(this.seed), true)))
+    steps.push(() => (this.tex.slip = texture(gl, B.slipTex(), true)))
+    steps.push(() => (this.tex.denim = texture(gl, B.denimTex(this.seed), true)))
+    steps.push(() => (this.tex.mamian = texture(gl, B.mamianTex(), true)))
+    steps.push(() => (this.tex.tulle = texture(gl, B.tulleTex(this.seed), true)))
+    steps.push(() => {
+      this.dynVB = gl.createBuffer()!
+      this.dynIB = gl.createBuffer()!
+      this.itVB = gl.createBuffer()!
+      this.itIB = gl.createBuffer()!
+      this.sh = null
+      this.layers.clear()
+    })
+    return steps
   }
 
   private layer(s: Surface): LayerGL {
